@@ -1,7 +1,11 @@
 import { NextFunction, Request, Response } from "express";
 import { jwtVerify } from "jose";
 
-const JWT_SECRET = process.env.JWT_SECRET!;
+const JWT_SECRET = process.env.JWT_SECRET;
+const JWT_ISSUER = process.env.JWT_ISSUER || "genxbaby-auth";
+const JWT_AUDIENCE = process.env.JWT_AUDIENCE || "genxbaby-frontend";
+
+const ALLOWED_ROLES = new Set(["ADMIN", "OWNER"]);
 
 export async function requireAdmin(
   req: Request,
@@ -9,31 +13,60 @@ export async function requireAdmin(
   next: NextFunction
 ) {
   try {
-    const cookieHeader = req.headers.cookie ?? "";
-    const token = cookieHeader
-      .split(";")
-      .map((c) => c.trim())
-      .find((c) => c.startsWith("auth_token="))
-      ?.split("=")[1];
+    if (!JWT_SECRET || JWT_SECRET.length < 32) {
+      console.error("ADMIN AUTH ERROR: JWT_SECRET is missing or invalid");
+      return res.status(503).json({ error: "Authentication service misconfigured" });
+    }
+
+    const authorization = req.headers.authorization;
+    const bearerToken = authorization?.match(/^Bearer\s+(\S+)$/i)?.[1];
+
+    const cookieToken = req.headers.cookie
+      ?.split(";")
+      .map((cookie) => cookie.trim())
+      .find((cookie) => cookie.startsWith("auth_token="))
+      ?.slice("auth_token=".length);
+
+    const token = bearerToken || cookieToken;
 
     if (!token) {
-      return res.status(401).json({ error: "Unauthorized" });
+      return res.status(401).json({ error: "Access token required" });
     }
 
     const verified = await jwtVerify(
       token,
-      new TextEncoder().encode(JWT_SECRET)
+      new TextEncoder().encode(JWT_SECRET),
+      {
+        algorithms: ["HS256"],
+        issuer: JWT_ISSUER,
+        audience: JWT_AUDIENCE
+      }
     );
-    const payload: any = verified.payload;
 
-    if (payload.role !== "ADMIN") {
+    const payload = verified.payload;
+    const userId = Number(payload.sub);
+    const role =
+      typeof payload.role === "string" ? payload.role.toUpperCase() : "";
+
+    if (
+      payload.typ !== "access" ||
+      !Number.isSafeInteger(userId) ||
+      userId <= 0 ||
+      !ALLOWED_ROLES.has(role)
+    ) {
       return res.status(403).json({ error: "Forbidden" });
     }
 
-    (req as any).adminId = payload.userId;
-    next();
-  } catch (err) {
-    console.error("ADMIN AUTH ERROR:", err);
-    return res.status(401).json({ error: "Invalid or expired token" });
+    (req as any).adminId = userId;
+    (req as any).adminRole = role;
+
+    return next();
+  } catch (error) {
+    console.error(
+      "ADMIN AUTH ERROR:",
+      error instanceof Error ? error.message : "Token verification failed"
+    );
+
+    return res.status(401).json({ error: "Invalid or expired access token" });
   }
 }
